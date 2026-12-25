@@ -2,7 +2,7 @@
 
 [English](README_EN.md) | 中文
 
-一个适用于 New API 的纯静态使用日志看板。服务器定时从日志导出接口下载 CSV，按自然月归档；浏览器读取月度 CSV，并在本地完成筛选、汇总和图表渲染。
+一个适用于 New API 的静态使用统计看板。Python 更新器按月归档 CSV，再按日期、成员和模型汇总请求。浏览器在内存中缓存各月汇总，每分钟检查一次索引。选中周期及跨月自然周涉及的数据没有变化时，跳过业务数据下载和图表重绘。
 
 支持的视图包括：
 
@@ -46,6 +46,7 @@
 New API 日志导出接口
   -> server/update_dashboard.py
   -> /var/www/newapi-dashboard/data/months/YYYY/YYYY-MM.csv
+  -> /var/www/newapi-dashboard/data/summary/YYYY/YYYY-MM.json
   -> /var/www/newapi-dashboard/data/index.json
   -> Nginx
   -> 浏览器中的 index.html + ECharts + Papa Parse
@@ -60,6 +61,7 @@ New API 日志导出接口
 |-- index.html
 |-- server/
 |   `-- update_dashboard.py
+|-- tests/
 |-- deploy/
 |   |-- deploy-dashboard.ps1
 |   `-- nginx-newapi-dashboard.conf
@@ -158,7 +160,7 @@ python3 "$HOME/newapi-dashboard-runtime/update_dashboard.py"
 1. 下载当前自然月。
 2. 首次运行时下载并封存上一个自然月。
 3. 写入 `/var/www/newapi-dashboard/data/months/YYYY/YYYY-MM.csv`。
-4. 生成 `/var/www/newapi-dashboard/data/index.json`。
+4. 生成 `data/summary/YYYY/YYYY-MM.json` 月度汇总并更新 `data/index.json` 索引。
 
 强制重新下载上个月：
 
@@ -255,6 +257,16 @@ install -m 644 index.html /var/www/newapi-dashboard/index.html
 install -m 644 vendor/echarts.min.js vendor/papaparse.min.js /var/www/newapi-dashboard/vendor/
 install -m 750 server/update_dashboard.py "$HOME/newapi-dashboard-runtime/update_dashboard.py"
 ```
+
+### 为已有 CSV 归档启用汇总
+
+安装新版更新器后，在服务器上使用与定时任务相同的用户、锁文件和 `NEW_API_DATA_DIR` 运行以下命令。它仅读取已有 CSV，无需访问 API 或提供凭证，并保留原索引的更新时间。
+
+```bash
+flock -w 240 "$HOME/newapi-dashboard-runtime/update.lock" python3 "$HOME/newapi-dashboard-runtime/update_dashboard.py" --rebuild-summary
+```
+
+定时任务也会自动补齐缺失的汇总并重新生成有变化的月份。旧页面仍可读取原始 CSV。新版页面遇到旧索引或汇总不可用时自动回退到 CSV。仅上传静态页面不会安装 Python 更新器。汇总文件含成员和用量信息，应与原始日志一同保护。
 
 ### 从 Windows 上传静态页面
 

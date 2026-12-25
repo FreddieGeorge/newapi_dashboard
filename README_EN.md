@@ -2,7 +2,7 @@
 
 English | [中文](README.md)
 
-A static usage analytics dashboard for New API. A server-side Python job downloads exported CSV logs and archives them by calendar month. The browser loads those files and performs filtering, aggregation, and chart rendering locally.
+A static New API dashboard. The Python updater archives monthly CSV logs and groups requests by day, member and model. The browser caches monthly summaries in memory and checks the index every minute. When the selected period and adjacent weeks are unchanged, it skips data downloads and chart updates.
 
 Features:
 
@@ -46,6 +46,7 @@ The heatmap shows daily usage across the year and can switch between requests, c
 New API log export endpoint
   -> server/update_dashboard.py
   -> /var/www/newapi-dashboard/data/months/YYYY/YYYY-MM.csv
+  -> /var/www/newapi-dashboard/data/summary/YYYY/YYYY-MM.json
   -> /var/www/newapi-dashboard/data/index.json
   -> Nginx
   -> index.html + ECharts + Papa Parse in the browser
@@ -60,6 +61,7 @@ The page is entirely static and never receives API credentials. The export URL, 
 |-- index.html
 |-- server/
 |   `-- update_dashboard.py
+|-- tests/
 |-- deploy/
 |   |-- deploy-dashboard.ps1
 |   `-- nginx-newapi-dashboard.conf
@@ -158,7 +160,7 @@ It will:
 1. Download the current calendar month.
 2. Download and finalize the previous month on the first run.
 3. Write monthly files under `/var/www/newapi-dashboard/data/months/`.
-4. Generate `/var/www/newapi-dashboard/data/index.json`.
+4. Publish monthly summaries under `data/summary/YYYY/YYYY-MM.json` and update `data/index.json`.
 
 Force a refresh of the previous month when needed:
 
@@ -253,6 +255,16 @@ install -m 644 index.html /var/www/newapi-dashboard/index.html
 install -m 644 vendor/echarts.min.js vendor/papaparse.min.js /var/www/newapi-dashboard/vendor/
 install -m 750 server/update_dashboard.py "$HOME/newapi-dashboard-runtime/update_dashboard.py"
 ```
+
+### Upgrade an existing CSV archive
+
+After installing the new updater, run the following command on the server using the same account, lock and `NEW_API_DATA_DIR` as the scheduled job. It reads existing CSV files without contacting the API or requiring credentials. It preserves the previous update timestamp.
+
+```bash
+flock -w 240 "$HOME/newapi-dashboard-runtime/update.lock" python3 "$HOME/newapi-dashboard-runtime/update_dashboard.py" --rebuild-summary
+```
+
+The regular job also builds missing summaries and replaces changed ones. The raw CSV files remain available to older clients. The updated page falls back to CSV for legacy indexes or unavailable summaries. A static-only deployment does not install the Python updater. Protect the summary files just like the raw logs because they contain member and usage data.
 
 ### Upload static assets from Windows
 

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import csv
+import hashlib
 import io
 import json
 import os
@@ -7,6 +8,7 @@ import sys
 import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 
@@ -78,8 +80,7 @@ def download_month(month_start, export_url, user_id, token):
     if missing:
         raise RuntimeError(f"Invalid CSV, missing fields: {', '.join(sorted(missing))}")
 
-    rows = list(reader)
-    return payload, len(rows)
+    return payload, sum(1 for _ in reader)
 
 
 def publish_month(month_start, payload):
@@ -109,18 +110,87 @@ def mark_finalized(month_start):
     return marker
 
 
-def rebuild_manifest(current_month):
+def summarize_month(payload, month_id):
+    reader = csv.DictReader(io.StringIO(payload.decode("utf-8-sig")), strict=True)
+    fields = ("花费", "提示词tokens", "补全tokens", "请求耗时ms")
+    if (set(fields) | {"时间", "类型", "令牌名称", "模型名称"}) - set(reader.fieldnames or []):
+        raise ValueError("Missing summary columns: " + month_id)
+    groups = {}
+    count = 0
+    totals = [0] * 5
+    for row in reader:
+        count += 1
+        if row["类型"].strip().lower() != "consume":
+            continue
+        stamp = row["时间"].strip().replace("T", " ", 1)
+        day = stamp[:10]
+        if len(day) != 10 or not day.startswith(month_id + "-"):
+            raise ValueError("Invalid summary date in " + month_id)
+        datetime.strptime(stamp, "%Y-%m-%d %H:%M:%S")
+        key = (day, row["令牌名称"].strip(), row["模型名称"].strip())
+        values = groups.setdefault(key, [0] * 5)
+        values[0] += 1
+        totals[0] += 1
+        for i, field in enumerate(fields, 1):
+            try:
+                number = Decimal(row[field].replace(",", "").strip() or "0")
+            except InvalidOperation:
+                continue  # Same zero fallback as numberValue in index.html.
+            if number.is_finite():
+                values[i] += number
+                totals[i] += number
+    if [sum(v[i] for v in groups.values()) for i in range(5)] != totals:
+        raise ValueError("Summary totals mismatch: " + month_id)
+    # day, raw member, model, requests, cost, prompt, completion, latency sum
+    return count, totals[0], [list(key) + values for key, values in groups.items()]
+
+
+def publish_summary(path, previous):
+    payload = path.read_bytes()
+    version = hashlib.sha256(payload).hexdigest()
+    target = DATA_DIR / "summary" / path.parent.name / (path.stem + ".json")
+    relative = target.relative_to(DATA_DIR).as_posix()
+    if (previous.get("dataVersion") == version and previous.get("summary") == relative
+            and previous.get("summaryVersion") == 1 and target.is_file()
+            and hashlib.sha256(target.read_bytes()).hexdigest() == previous.get("summaryHash")):
+        return {k: previous[k] for k in ("rows", "consumeRows", "summary", "dataVersion",
+                                         "summaryVersion", "summaryHash")}
+    try:
+        count, requests, rows = summarize_month(payload, path.stem)
+    except ValueError as error:
+        # Other New API exports may use timestamps that only the CSV reader understands.
+        # Leave this month on the legacy path instead of blocking the entire archive.
+        reader = csv.DictReader(io.StringIO(payload.decode("utf-8-sig")), strict=True)
+        if REQUIRED_FIELDS - set(reader.fieldnames or []):
+            raise
+        print("{}: using CSV fallback ({})".format(path.stem, error), file=sys.stderr)
+        return {"rows": sum(1 for _ in reader), "dataVersion": version}
+    document = {"version": 1, "id": path.stem, "dataVersion": version, "rows": rows}
+    encoded = json.dumps(document, ensure_ascii=False, separators=(",", ":"), allow_nan=False,
+                         default=float).encode("utf-8")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = target.with_suffix(".json.tmp")
+    temporary.write_bytes(encoded)
+    os.chmod(temporary, 0o644)
+    os.replace(temporary, target)
+    print("{}: {} requests -> {} groups, {} bytes".format(path.stem, requests, len(rows), len(encoded)))
+    return {"rows": count, "consumeRows": requests, "summary": relative, "dataVersion": version,
+            "summaryVersion": 1, "summaryHash": hashlib.sha256(encoded).hexdigest()}
+
+
+def rebuild_manifest(current_month, preserve_timestamp=False):
+    index = DATA_DIR / "index.json"
+    old = json.loads(index.read_text(encoding="utf-8-sig")) if index.exists() else {}
+    previous = {m["id"]: m for m in old.get("months", [])}
     months = []
     for path in sorted(MONTHS_DIR.glob("*/????-??.csv")):
         month_id = path.stem
-        with path.open("r", encoding="utf-8-sig", newline="") as handle:
-            row_count = sum(1 for _ in csv.DictReader(handle))
         months.append({
             "id": month_id,
             "year": int(month_id[:4]),
             "month": int(month_id[5:7]),
             "file": f"months/{month_id[:4]}/{month_id}.csv",
-            "rows": row_count,
+            **publish_summary(path, previous.get(month_id, {})),
             "complete": month_id < current_month.strftime("%Y-%m"),
         })
 
@@ -129,17 +199,21 @@ def rebuild_manifest(current_month):
         "updatedAt": datetime.now(TIME_ZONE).isoformat(),
         "months": months,
     }
+    if preserve_timestamp and old.get("updatedAt"):
+        manifest["updatedAt"] = old["updatedAt"]
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     temporary = DATA_DIR / "index.json.tmp"
-    temporary.write_text(
-        json.dumps(manifest, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
+    temporary.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
     os.chmod(temporary, 0o644)
     os.replace(temporary, DATA_DIR / "index.json")
 
 
 def main():
+    if sys.argv[1:] == ["--rebuild-summary"]:
+        if not any(MONTHS_DIR.glob("*/????-??.csv")):
+            raise RuntimeError("No local CSV archives")
+        rebuild_manifest(datetime.now(TIME_ZONE), preserve_timestamp=True)
+        return
     supported_arguments = {"--refresh-previous"}
     unknown_arguments = set(sys.argv[1:]) - supported_arguments
     if unknown_arguments:

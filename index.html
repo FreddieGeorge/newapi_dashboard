@@ -749,7 +749,7 @@
       const FREQUENCY_METRICS = Object.freeze({
         requests: {
           label: '请求次数',
-          value: () => 1,
+          value: row => row.requests,
           summary: value => `${formatNumber(value)} 次请求`,
           tooltip: value => `请求次数：${formatNumber(value)}`
         },
@@ -917,22 +917,23 @@
         return dateKey(date).slice(0, 7);
       }
 
+      const numberFormats = new Map();
+      const costFormat = new Intl.NumberFormat('zh-CN', { minimumFractionDigits: 4, maximumFractionDigits: 6 });
+      const compactFormat = new Intl.NumberFormat('zh-CN', { notation: 'compact', maximumFractionDigits: 1 });
+
       function formatNumber(value, maximumFractionDigits = 0) {
-        return new Intl.NumberFormat('zh-CN', { maximumFractionDigits }).format(value);
+        if (!numberFormats.has(maximumFractionDigits)) {
+          numberFormats.set(maximumFractionDigits, new Intl.NumberFormat('zh-CN', { maximumFractionDigits }));
+        }
+        return numberFormats.get(maximumFractionDigits).format(value);
       }
 
       function formatCost(value) {
-        return value.toLocaleString('zh-CN', {
-          minimumFractionDigits: 4,
-          maximumFractionDigits: 6
-        });
+        return costFormat.format(value);
       }
 
       function formatCompact(value) {
-        return new Intl.NumberFormat('zh-CN', {
-          notation: 'compact',
-          maximumFractionDigits: 1
-        }).format(value);
+        return compactFormat.format(value);
       }
 
       function formatUpdatedAt(value) {
@@ -979,7 +980,7 @@
         const rawMember = String(row[FIELD.member] ?? '').trim();
         const member = MEMBER_ALIASES[rawMember.toLowerCase()] || rawMember || '未命名成员';
         return {
-          time,
+          requests: 1,
           day: time ? dateKey(time) : '',
           member,
           model: String(row[FIELD.model] ?? '').trim() || '未知模型',
@@ -1029,30 +1030,46 @@
       }
 
       function initializeDimensionFilters() {
-        const validDates = allRows.map(row => row.time).filter(Boolean).sort((a, b) => a - b);
-        if (!validDates.length) return;
-
-        const minimum = dateKey(validDates[0]);
-        const maximum = dateKey(validDates[validDates.length - 1]);
-        const members = [...new Set(allRows.map(row => row.member))].sort((a, b) => a.localeCompare(b, 'zh-CN'));
-        const models = [...new Set(allRows.map(row => row.model))].sort((a, b) => a.localeCompare(b, 'zh-CN'));
+        let minimum = '', maximum = '';
+        const names = new Set(), modelNames = new Set();
+        for (const row of allRows) {
+          if (!minimum || row.day < minimum) minimum = row.day;
+          if (row.day > maximum) maximum = row.day;
+          names.add(row.member);
+          modelNames.add(row.model);
+        }
+        const members = [...names].sort((a, b) => a.localeCompare(b, 'zh-CN'));
+        const models = [...modelNames].sort((a, b) => a.localeCompare(b, 'zh-CN'));
         populateSelect(elements.memberFilter, members, '全部成员');
         populateSelect(elements.modelFilter, models, '全部模型');
 
         const fileCount = filesForSelection().length;
-        elements.dataRange.textContent = `${minimum} 至 ${maximum} · ${fileCount} 个自然月 · 每日 08:00-21:00 整点更新`;
+        elements.dataRange.textContent = `${minimum ? minimum + ' 至 ' + maximum : '暂无消费记录'} · ${fileCount} 个自然月 · 每日 08:00-21:00 整点更新`;
       }
 
       function filteredRows() {
-        return applyDimensionFilters(allRows);
+        return currentSelection().rows;
+      }
+
+      // Keep the costly member ranking across theme, heatmap and member-bar changes.
+      let selectionCache;
+      function currentSelection() {
+        const member = elements.memberFilter.value;
+        const model = elements.modelFilter.value;
+        if (selectionCache?.source !== allRows || selectionCache.member !== member || selectionCache.model !== model) {
+          const rows = applyDimensionFilters(allRows);
+          const memberData = aggregate(rows, 'member').sort((a, b) => b.cost - a.cost);
+          selectionCache = { source: allRows, member, model, rows, memberData };
+        }
+        return selectionCache;
       }
 
       function applyDimensionFilters(rows) {
         const member = elements.memberFilter.value;
         const model = elements.modelFilter.value;
 
+        if (!member && !model) return rows;
         return rows.filter(row => {
-          if (!row.time) return false;
           if (member && row.member !== member) return false;
           if (model && row.model !== model) return false;
           return true;
@@ -1122,7 +1139,7 @@
             });
           }
           const item = map.get(key);
-          item.requests += 1;
+          item.requests += row.requests;
           item.cost += row.cost;
           item.prompt += row.prompt;
           item.completion += row.completion;
@@ -1132,18 +1149,22 @@
         return [...map.values()];
       }
 
-      function renderMetrics(rows) {
-        const totalCost = rows.reduce((sum, row) => sum + row.cost, 0);
-        const prompt = rows.reduce((sum, row) => sum + row.prompt, 0);
-        const completion = rows.reduce((sum, row) => sum + row.completion, 0);
-        const members = new Set(rows.map(row => row.member)).size;
+      function renderMetrics(memberData) {
+        let totalCost = 0, prompt = 0, completion = 0, requests = 0;
+        for (const item of memberData) {
+          totalCost += item.cost;
+          prompt += item.prompt;
+          completion += item.completion;
+          requests += item.requests;
+        }
+        const members = memberData.length;
 
         document.getElementById('totalCost').textContent = formatCost(totalCost);
-        document.getElementById('totalRequests').textContent = formatNumber(rows.length);
+        document.getElementById('totalRequests').textContent = formatNumber(requests);
         document.getElementById('totalTokens').textContent = formatCompact(prompt + completion);
         document.getElementById('activeMembers').textContent = formatNumber(members);
-        document.getElementById('costContext').textContent = `平均 ${rows.length ? formatCost(totalCost / rows.length) : '0'} / 请求`;
-        document.getElementById('requestContext').textContent = rows.length ? `${formatNumber(rows.length / Math.max(members, 1), 1)} 次 / 活跃成员` : '筛选范围内';
+        document.getElementById('costContext').textContent = `平均 ${requests ? formatCost(totalCost / requests) : '0'} / 请求`;
+        document.getElementById('requestContext').textContent = requests ? `${formatNumber(requests / Math.max(members, 1), 1)} 次 / 活跃成员` : '筛选范围内';
         document.getElementById('tokenContext').textContent = `提示 ${formatCompact(prompt)} · 补全 ${formatCompact(completion)}`;
         document.getElementById('memberContext').textContent = elements.memberFilter.value ? '当前选中成员' : '有请求的成员';
       }
@@ -1185,7 +1206,7 @@
           }
           const item = totals.get(key);
           item.cost += row.cost;
-          item.requests += 1;
+          item.requests += row.requests;
           item.members.add(row.member);
         });
 
@@ -1234,9 +1255,10 @@
           : '按周一至周日统计，首尾周可能包含相邻月份数据。';
         elements.periodSummaryChart.style.minWidth = `${data.length * (yearly ? 88 : 130)}px`;
         elements.periodSummaryChart.setAttribute('aria-label', `${memberLabel}${yearly ? '每月' : '自然周'}花费汇总图`);
-        charts.periodSummary.resize();
+        resizeIfNeeded(charts.periodSummary);
         charts.periodSummary.setOption({
-          animationDurationUpdate: 350,
+          animationDuration: automaticRender ? 0 : 180,
+          animationDurationUpdate: automaticRender ? 0 : 180,
           color: [theme.memberBar],
           textStyle: { color: theme.text },
           tooltip: {
@@ -1316,7 +1338,7 @@
         rows.forEach(row => {
           const value = metric.value(row);
           values.set(row.day, (values.get(row.day) || 0) + value);
-          requests.set(row.day, (requests.get(row.day) || 0) + 1);
+          requests.set(row.day, (requests.get(row.day) || 0) + row.requests);
           total += value;
         });
         const maximum = Math.max(0, ...values.values());
@@ -1331,9 +1353,10 @@
         elements.frequencyChart.classList.toggle('is-year', yearly);
         elements.frequencyChart.classList.toggle('is-month', !yearly);
         elements.frequencyChart.setAttribute('aria-label', `${memberLabel}${yearly ? '全年' : '当月'}每日${metric.label}热力图`);
-        charts.frequency.resize();
+        resizeIfNeeded(charts.frequency);
         charts.frequency.setOption({
-          animationDurationUpdate: 300,
+          animationDuration: automaticRender ? 0 : 180,
+          animationDurationUpdate: automaticRender ? 0 : 180,
           textStyle: { color: theme.text },
           tooltip: {
             ...baseTooltip(),
@@ -1385,8 +1408,7 @@
         }, true);
       }
 
-      function renderMemberCostChart(rows) {
-        const data = aggregate(rows, 'member').sort((a, b) => b.cost - a.cost);
+      function renderMemberCostChart(data) {
         const theme = chartTheme();
         const nextMemberRankKey = data.map(item => item.name).join('\u0000');
         if (nextMemberRankKey !== memberRankKey) memberRankStart = 0;
@@ -1395,7 +1417,8 @@
         const scrollable = data.length > MEMBER_RANK_VISIBLE_COUNT;
         memberRankStart = Math.min(memberRankStart, Math.max(0, data.length - MEMBER_RANK_VISIBLE_COUNT));
         charts.memberCost.setOption({
-          animationDurationUpdate: 350,
+          animationDuration: automaticRender ? 0 : 180,
+          animationDurationUpdate: automaticRender ? 0 : 180,
           color: [theme.memberBar],
           textStyle: { color: theme.text },
           tooltip: {
@@ -1483,7 +1506,8 @@
         elements.modelChartTitle.textContent = modelMember ? `${modelMember} · 模型花费构成` : '模型花费构成';
         elements.modelChartMeta.textContent = modelMember ? '再次点击左侧同一成员恢复全部' : '点击左侧成员柱查看个人构成';
         charts.model.setOption({
-          animationDurationUpdate: 350,
+          animationDuration: automaticRender ? 0 : 180,
+          animationDurationUpdate: automaticRender ? 0 : 180,
           color: [theme.memberBar, ...theme.series.slice(1)],
           textStyle: { color: theme.text },
           tooltip: {
@@ -1508,10 +1532,10 @@
         }, true);
       }
 
-      function renderTrendChart(rows) {
+      function renderTrendChart(rows, memberData) {
         const bucketFor = row => periodMode === 'year' ? row.day.slice(0, 7) : row.day;
         const periods = [...new Set(rows.map(bucketFor))].sort();
-        const members = aggregate(rows, 'member').sort((a, b) => b.cost - a.cost).map(item => item.name);
+        const members = memberData.map(item => item.name);
         const totals = new Map();
         rows.forEach(row => {
           const key = `${bucketFor(row)}\u0000${row.member}`;
@@ -1520,7 +1544,8 @@
         const theme = chartTheme();
 
         charts.trend.setOption({
-          animationDurationUpdate: 350,
+          animationDuration: automaticRender ? 0 : 180,
+          animationDurationUpdate: automaticRender ? 0 : 180,
           color: theme.series,
           textStyle: { color: theme.text },
           tooltip: {
@@ -1562,8 +1587,7 @@
         }, true);
       }
 
-      function renderTable(rows) {
-        const data = aggregate(rows, 'member').sort((a, b) => b.cost - a.cost);
+      function renderTable(data) {
         elements.tableMeta.textContent = `${formatNumber(data.length)} 位成员 · 按花费降序`;
         elements.memberTable.innerHTML = data.map(item => {
           const primaryModel = [...item.models.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] || '-';
@@ -1581,83 +1605,166 @@
         elements.emptyState.hidden = data.length > 0;
       }
 
-      function render() {
-        const rows = filteredRows();
-        if (modelMember && !rows.some(row => row.member === modelMember)) modelMember = '';
-        const focusedRows = modelMember ? rows.filter(row => row.member === modelMember) : rows;
-        const summaryBaseRows = applyDimensionFilters(periodMode === 'month' ? weeklyRows : allRows);
-        const summaryFocusedRows = modelMember
-          ? summaryBaseRows.filter(row => row.member === modelMember)
-          : summaryBaseRows;
-        renderMetrics(rows);
-        renderPeriodSummaryChart(summaryFocusedRows);
-        renderFrequencyChart(focusedRows);
-        renderMemberCostChart(rows);
-        renderModelChart(focusedRows);
-        renderTrendChart(rows);
-        renderTable(rows);
+      function resizeIfNeeded(chart) {
+        const el = chart.getDom();
+        if (chart.getWidth() !== el.clientWidth || chart.getHeight() !== el.clientHeight) {
+          chart.resize({ silent: true });
+        }
       }
 
-      async function loadData() {
-        setStatus('loading', '正在刷新');
-        clearError();
+      function render() {
+        const { rows, memberData } = currentSelection();
+        if (modelMember && !rows.some(row => row.member === modelMember)) modelMember = '';
+        const focus = list => modelMember ? list.filter(row => row.member === modelMember) : list;
+        const focusedRows = focus(rows);
+        const summaryRows = periodMode === 'year' ? focusedRows : focus(applyDimensionFilters(weeklyRows));
+        renderMetrics(memberData);
+        renderPeriodSummaryChart(summaryRows);
+        renderFrequencyChart(focusedRows);
+        renderMemberCostChart(memberData);
+        renderModelChart(focusedRows);
+        renderTrendChart(rows, memberData);
+        renderTable(memberData);
+      }
 
+      const monthCache = new Map();
+      let activeLoad = null;
+      let appliedKey = '';
+      let displayed = null;
+      let automaticRender = false;
+
+      function monthKey(file) {
+        return [file.id, file.dataVersion || catalog.updatedAt, file.summaryVersion, file.summary, file.summaryHash,
+          file.file, file.rows, file.consumeRows].join('|');
+      }
+
+      function decodeSummary(doc, file) {
+        if (doc.version !== 1 || doc.id !== file.id || doc.dataVersion !== file.dataVersion || !Array.isArray(doc.rows)) {
+          throw new Error('汇总版本不匹配');
+        }
+        let count = 0;
+        const rows = doc.rows.map(entry => {
+          if (!Array.isArray(entry) || entry.length !== 8) throw new Error('汇总格式异常');
+          const [day, raw, model, requests, cost, prompt, completion, latency] = entry;
+          if (typeof day !== 'string' || !day.startsWith(file.id + '-') || day.length !== 10
+              || dateKey(dateFromKey(day)) !== day || typeof raw !== 'string' || typeof model !== 'string'
+              || !Number.isSafeInteger(requests) || requests < 1
+              || ![cost, prompt, completion, latency].every(Number.isFinite)) throw new Error('汇总数据异常');
+          count += requests;
+          const member = MEMBER_ALIASES[raw.toLowerCase()] || raw || '未命名成员';
+          return { day, member, model: model || '未知模型', requests, cost, prompt, completion, latency };
+        });
+        if (count !== file.consumeRows) throw new Error('汇总请求数不匹配');
+        return rows;
+      }
+
+      async function getFile(path, signal) {
+        const response = await fetch(path, { cache: 'no-store', signal });
+        if (!response.ok) throw new Error(path + ' HTTP ' + response.status);
+        return response;
+      }
+
+      async function loadMonth(file, signal) {
+        const key = monthKey(file);
+        const cached = monthCache.get(file.id);
+        if (cached?.key === key) return cached.rows;
+        let rows;
+        if (file.summary && file.summaryVersion === 1) {
+          try {
+            const response = await getFile('data/' + file.summary, signal);
+            rows = decodeSummary(await response.json(), file);
+          } catch (error) {
+            if (signal.aborted) throw error;
+            console.warn(file.id + ' 汇总不可用，改读 CSV', error);
+          }
+        }
+        if (!rows) {
+          const response = await getFile('data/' + file.file, signal);
+          const text = (await response.text()).replace(/^\uFEFF/, '');
+          signal.throwIfAborted();
+          const parsed = Papa.parse(text, { header: true, skipEmptyLines: 'greedy' });
+          if (parsed.errors.length || Object.values(FIELD).some(field => !parsed.meta.fields?.includes(field))
+              || parsed.data.length !== Number(file.rows)) throw new Error(file.id + ' CSV 校验失败');
+          rows = parsed.data.filter(row => String(row[FIELD.type]).trim().toLowerCase() === 'consume')
+            .map(normalizeRow).filter(row => row.day);
+          if (file.consumeRows != null && rows.length !== file.consumeRows) throw new Error(file.id + ' 请求数不匹配');
+        }
+        signal.throwIfAborted();
+        monthCache.delete(file.id);
+        monthCache.set(file.id, { key, rows });
+        if (monthCache.size > 24) monthCache.delete(monthCache.keys().next().value);
+        return rows;
+      }
+
+      async function loadData(poll = false) {
+        if (poll && activeLoad) return;
+        activeLoad?.abort();
+        const controller = activeLoad = new AbortController();
+        const signal = controller.signal;
+        const timeout = setTimeout(() => controller.abort(), 45000);
+        if (!poll) {
+          clearError();
+          setStatus('loading', '正在加载');
+        }
         try {
-          if (!window.Papa || !window.echarts) {
-            throw new Error('图表依赖未加载，请检查 vendor 目录中的 JS 文件');
+          if (!window.Papa || !window.echarts) throw new Error('图表依赖未加载，请检查 vendor 目录');
+          if (poll || !catalog.months.length) {
+            const response = await getFile(CATALOG_URL, signal);
+            const next = await response.json();
+            signal.throwIfAborted();
+            if (!Array.isArray(next.months) || !next.months.some(file => Number(file.rows) > 0)) {
+              throw new Error('月份目录中没有可用数据');
+            }
+            const choices = list => list.map(m => [m.id, m.rows > 0, m.complete].join(':')).join(',');
+            const changed = choices(next.months) !== choices(catalog.months);
+            catalog = next;
+            if (changed) initializePeriodSelectors();
+            for (const [id, cached] of monthCache) {
+              const file = catalog.months.find(item => item.id === id);
+              if (!file || cached.key !== monthKey(file)) monthCache.delete(id);
+            }
           }
-
-          const catalogResponse = await fetch(`${CATALOG_URL}?t=${Date.now()}`, { cache: 'no-store' });
-          if (!catalogResponse.ok) throw new Error(`月份目录请求失败，HTTP ${catalogResponse.status}`);
-          catalog = await catalogResponse.json();
-          if (!Array.isArray(catalog.months) || !catalog.months.length) {
-            throw new Error('月份目录中没有可用数据');
-          }
-
-          initializePeriodSelectors();
           const files = filesForSelection();
           if (!files.length) throw new Error('所选周期没有归档数据');
-          const weeklySelection = periodMode === 'month'
-            ? filesForWeeklySummary()
-            : { files, missingMonths: [] };
-          const requestedFiles = [...new Map(
-            [...files, ...weeklySelection.files].map(file => [file.id, file])
-          ).values()];
-
-          const batches = await Promise.all(requestedFiles.map(async file => {
-            const response = await fetch(`data/${file.file}?t=${Date.now()}`, { cache: 'no-store' });
-            if (!response.ok) throw new Error(`${file.id} 数据请求失败，HTTP ${response.status}`);
-            const text = (await response.text()).replace(/^\uFEFF/, '');
-            const parsed = Papa.parse(text, { header: true, skipEmptyLines: 'greedy' });
-
-            if (parsed.errors.length && !parsed.data.length) {
-              throw new Error(`${file.id} CSV 解析失败：${parsed.errors[0].message}`);
-            }
-
-            const fields = parsed.meta.fields || [];
-            const missing = Object.values(FIELD).filter(field => !fields.includes(field));
-            if (missing.length) throw new Error(`${file.id} CSV 缺少字段：${missing.join('、')}`);
-            const rows = parsed.data
-              .filter(row => String(row[FIELD.type] ?? '').trim().toLowerCase() === 'consume')
-              .map(normalizeRow)
-              .filter(row => row.time);
-            return [file.id, rows];
-          }));
-
-          const rowsByMonth = new Map(batches);
-          allRows = files.flatMap(file => rowsByMonth.get(file.id) || []);
-          weeklyRows = weeklySelection.files.flatMap(file => rowsByMonth.get(file.id) || []);
-          weeklyMissingMonths = weeklySelection.missingMonths;
-          initializeDimensionFilters();
-          render();
-          const periodLabel = periodMode === 'year'
-            ? `${elements.yearFilter.value}年`
-            : monthLabel(elements.monthFilter.value);
-          setStatus('ok', `${periodLabel} · 数据更新于 ${formatUpdatedAt(catalog.updatedAt)}`);
+          const weekly = periodMode === 'month' ? filesForWeeklySummary() : { files, missingMonths: [] };
+          const requested = [...new Set([...files, ...weekly.files])];
+          const key = JSON.stringify([periodMode, files.map(f => f.id), weekly.missingMonths,
+            requested.map(f => [monthKey(f), f.complete])]);
+          if (key !== appliedKey || !poll) {
+            const batches = await Promise.all(requested.map(file => loadMonth(file, signal)));
+            signal.throwIfAborted();
+            const byMonth = new Map(requested.map((file, i) => [file.id, batches[i]]));
+            allRows = files.flatMap(file => byMonth.get(file.id));
+            weeklyRows = periodMode === 'month' ? weekly.files.flatMap(file => byMonth.get(file.id)) : [];
+            weeklyMissingMonths = weekly.missingMonths;
+            initializeDimensionFilters();
+            automaticRender = poll;
+            try { render(); } finally { automaticRender = false; }
+            appliedKey = key;
+          }
+          displayed = { mode: periodMode, month: elements.monthFilter.value, year: elements.yearFilter.value,
+            updatedAt: catalog.updatedAt, catalog };
+          clearError();
+          const label = periodMode === 'year' ? displayed.year + '年' : monthLabel(displayed.month);
+          setStatus('ok', label + ' · 数据更新于 ' + formatUpdatedAt(catalog.updatedAt));
         } catch (error) {
-          console.error(error);
-          setStatus('error', '更新失败');
-          showError(error.message || '数据加载失败');
+          if (controller !== activeLoad) return;
+          const message = signal.aborted ? '数据加载超时' : error.message;
+          controller.abort();
+          if (displayed) {
+            catalog = displayed.catalog;
+            initializePeriodSelectors();
+            elements.monthFilter.value = displayed.month;
+            elements.yearFilter.value = displayed.year;
+            setPeriodMode(displayed.mode, false);
+            setStatus('error', '更新失败 · 保留 ' + formatUpdatedAt(displayed.updatedAt) + ' 的数据');
+          } else {
+            setStatus('error', '更新失败');
+          }
+          showError(message);
+        } finally {
+          clearTimeout(timeout);
+          if (activeLoad === controller) activeLoad = null;
         }
       }
 
@@ -1695,7 +1802,8 @@
             elements.frequencyMetricButtons.forEach(item => {
               item.setAttribute('aria-pressed', String(item.dataset.frequencyMetric === frequencyMetric));
             });
-            render();
+            const rows = filteredRows();
+            renderFrequencyChart(modelMember ? rows.filter(row => row.member === modelMember) : rows);
           });
         });
 
@@ -1832,7 +1940,7 @@
 
         setPeriodMode('month', false);
         loadData();
-        setInterval(loadData, REFRESH_INTERVAL_MS);
+        setInterval(() => loadData(true), REFRESH_INTERVAL_MS);
       }
 
       initializeApp();
