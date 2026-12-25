@@ -60,7 +60,8 @@ The page is entirely static and never receives API credentials. The export URL, 
 .
 |-- index.html
 |-- server/
-|   `-- update_dashboard.py
+|   |-- update_dashboard.py
+|   `-- quota_collector.py
 |-- tests/
 |-- deploy/
 |   |-- deploy-dashboard.ps1
@@ -110,7 +111,7 @@ sudo install -d -o "$USER" -g "$USER" -m 755 /var/www/newapi-dashboard /var/www/
 install -m 644 index.html /var/www/newapi-dashboard/index.html
 install -m 644 vendor/echarts.min.js vendor/papaparse.min.js /var/www/newapi-dashboard/vendor/
 install -d -m 755 "$HOME/newapi-dashboard-runtime/logs" "$HOME/newapi-dashboard-runtime/state"
-install -m 750 server/update_dashboard.py "$HOME/newapi-dashboard-runtime/update_dashboard.py"
+install -m 750 server/update_dashboard.py server/quota_collector.py "$HOME/newapi-dashboard-runtime/"
 ```
 
 ## 3. Configure the export endpoint and credentials
@@ -183,6 +184,22 @@ Month boundaries are calculated in UTC+8 and do not depend on the server's curre
 
 Credential files with mode `600` are recommended because environment variables may be recorded by process managers.
 
+### Optional period quotas
+
+Disabled by default. This feature requires a compatible CNY deployment with `/api/status` and paginated `/api/token/` responses containing per-key period limits, usage, remaining quota and reset times. The updater uses the same URL prefix, user ID and access token as the log export. Install both Python files as shown above. Restrict dashboard access because the snapshot contains API names and usage, though it omits key secrets.
+
+Set `NEW_API_QUOTA_ENABLED=true` and optionally `NEW_API_QUOTA_BASELINE=200` in the updater environment. Environment variables override files. For cron, use these files in the configured directory (default shown):
+
+```bash
+printf 'true\n' > "$HOME/.config/newapi-dashboard/quota_enabled"
+printf '200\n' > "$HOME/.config/newapi-dashboard/quota_baseline"
+flock -w 240 "$HOME/newapi-dashboard-runtime/update.lock" python3 "$HOME/newapi-dashboard-runtime/update_dashboard.py"
+```
+
+The baseline is a positive CNY amount (default 150). Active limits above or below it receive the “临时扩充” label. This display setting never changes upstream limits. The panel follows member selection only. A failed quota sync preserves the last snapshot and does not block usage statistics.
+
+To disable, set the switch to `false` and run the updater again. The next successful index publication hides the panel and removes the previous snapshot. The offline `--rebuild-summary` command applies settings without fetching quotas.
+
 ## 5. Configure Nginx and authentication
 
 The provided configuration enables HTTP Basic Auth. Replace `dashboard` with your preferred login name:
@@ -253,7 +270,7 @@ cd ~/newapi-dashboard
 git pull --ff-only
 install -m 644 index.html /var/www/newapi-dashboard/index.html
 install -m 644 vendor/echarts.min.js vendor/papaparse.min.js /var/www/newapi-dashboard/vendor/
-install -m 750 server/update_dashboard.py "$HOME/newapi-dashboard-runtime/update_dashboard.py"
+install -m 750 server/update_dashboard.py server/quota_collector.py "$HOME/newapi-dashboard-runtime/"
 ```
 
 ### Upgrade an existing CSV archive

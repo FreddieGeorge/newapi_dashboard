@@ -264,6 +264,24 @@
 
     .hidden { display: none !important; }
 
+    .quota-section { margin-bottom: 30px; }
+    .quota-actions { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+    .quota-actions select, .quota-toggle { border: 1px solid var(--border); border-radius: 6px; padding: 7px 10px; background: var(--surface); color: var(--text); font: inherit; }
+    .quota-toggle { display: block; margin: 12px auto 0; cursor: pointer; }
+    .quota-toggle[hidden] { display: none; }
+    .quota-table { min-width: 720px; }
+    .quota-progress { display: flex; gap: 10px; align-items: center; min-width: 155px; }
+    .quota-track { width: 100px; height: 7px; background: var(--surface-alt); border-radius: 6px; overflow: hidden; }
+    .quota-fill { height: 100%; background: var(--member-bar); border-radius: inherit; }
+    .quota-fill.warning { background: var(--amber); }
+    .quota-fill.danger { background: var(--red); }
+    .quota-subtext { display: block; color: var(--muted); font-size: 12px; margin-top: 4px; }
+    .quota-expanded-limit { color: var(--red); font-weight: 600; }
+    .quota-expansion-label { display: block; margin-top: 4px; color: var(--red); font-size: 12px; font-weight: 500; }
+    .quota-status { color: var(--muted); font-size: 12px; }
+    .quota-status.warning { color: var(--amber); }
+    .quota-section[hidden] { display: none; }
+
     .metrics {
       display: grid;
       grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -641,6 +659,25 @@
         <div class="metric-value" id="activeMembers">-</div>
         <div class="metric-context" id="memberContext">有请求的成员</div>
       </article>
+    </section>
+
+    <section class="section quota-section" id="quotaSection" hidden aria-labelledby="quotaTitle">
+      <div class="section-header">
+        <h2 id="quotaTitle">当前周期额度</h2>
+        <div class="quota-actions">
+          <span class="quota-status" id="quotaStatus" role="status">正在读取额度...</span>
+          <label for="quotaSort">排序</label><select id="quotaSort"><option value="usage">使用率从高到低</option><option value="reset">重置时间从近到远</option></select>
+        </div>
+      </div>
+      <p class="period-summary-note">各 API 按自己的周期计算，仅跟随成员筛选；不受自然月、年份和模型筛选影响。时间为北京时间。</p>
+      <div class="table-wrap">
+        <table class="quota-table">
+          <thead><tr><th>成员 / API</th><th class="number">本周期已用 / 限额</th><th>使用进度</th><th class="number">剩余</th><th>下次重置</th></tr></thead>
+          <tbody id="quotaTable"></tbody>
+        </table>
+        <div class="empty" id="quotaEmpty">正在读取额度...</div>
+      </div>
+      <button type="button" class="quota-toggle" id="quotaToggle" aria-expanded="false" hidden>展开全部</button>
     </section>
 
     <section class="section period-summary-section">
@@ -1038,6 +1075,7 @@
           names.add(row.member);
           modelNames.add(row.model);
         }
+        for (const item of quotaSnapshot?.items || []) names.add(quotaName(item));
         const members = [...names].sort((a, b) => a.localeCompare(b, 'zh-CN'));
         const models = [...modelNames].sort((a, b) => a.localeCompare(b, 'zh-CN'));
         populateSelect(elements.memberFilter, members, '全部成员');
@@ -1605,6 +1643,125 @@
         elements.emptyState.hidden = data.length > 0;
       }
 
+      let quotaConfig = null, quotaSnapshot = null, quotaLoad = null;
+      let quotaError = false, quotaExpanded = false, lastQuotaMember = '';
+      const quotaName = item => MEMBER_ALIASES[item.name.toLowerCase()] || item.name || '未命名成员';
+
+      function configureQuotas(config) {
+        quotaLoad?.abort();
+        quotaLoad = null;
+        quotaConfig = config?.enabled === true && Number.isFinite(config.baseline) && config.baseline > 0
+          ? config : null;
+        document.getElementById('quotaSection').hidden = !quotaConfig;
+        if (quotaConfig) {
+          loadQuotas(quotaConfig);
+        } else if (quotaSnapshot || quotaError) {
+          quotaSnapshot = null;
+          quotaError = quotaExpanded = false;
+          document.getElementById('quotaTable').replaceChildren();
+          if (appliedKey) {
+            const member = elements.memberFilter.value;
+            initializeDimensionFilters();
+            if (member !== elements.memberFilter.value) render();
+          }
+        }
+      }
+
+      function quotaDate(value) {
+        return new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(new Date(value));
+      }
+
+      function quotaAmount(value, item) {
+        if (item.unit === 'quota') return `${formatNumber(value)} 配额`;
+        return `¥${formatNumber(value / quotaSnapshot.currency.quotaPerUnit * quotaSnapshot.currency.displayRate, 2)}`;
+      }
+
+      function renderQuotas() {
+        if (!quotaConfig) return;
+        const table = document.getElementById('quotaTable');
+        const status = document.getElementById('quotaStatus');
+        const empty = document.getElementById('quotaEmpty');
+        const toggle = document.getElementById('quotaToggle');
+        if (!quotaSnapshot) {
+          status.textContent = quotaError ? '额度暂时无法读取' : '正在读取额度...';
+          status.classList.toggle('warning', quotaError);
+          empty.textContent = quotaError ? '暂无额度数据，稍后自动重试' : '正在读取额度...';
+          empty.hidden = false;
+          table.innerHTML = '';
+          toggle.hidden = true;
+          return;
+        }
+        const stale = Date.now() - Date.parse(quotaSnapshot.updatedAt) > 90 * 60 * 1000;
+        status.textContent = `${quotaError ? '刷新失败，保留上次数据 · ' : stale ? '数据较旧 · ' : ''}更新于 ${quotaDate(quotaSnapshot.updatedAt)}`;
+        status.classList.toggle('warning', quotaError || stale);
+        const member = elements.memberFilter.value;
+        lastQuotaMember = member;
+        const nameFor = quotaName;
+        const enabled = item => Boolean(item.periodType && item.limit > 0);
+        const ratio = item => enabled(item) ? item.used / item.limit : -1;
+        const items = quotaSnapshot.items.filter(item => !member || nameFor(item) === member).slice();
+        const sort = document.getElementById('quotaSort').value;
+        items.sort((a, b) => (sort === 'reset'
+          ? (enabled(a) && a.resetAt > 0 ? a.resetAt : Infinity) - (enabled(b) && b.resetAt > 0 ? b.resetAt : Infinity)
+          : ratio(b) - ratio(a)) || nameFor(a).localeCompare(nameFor(b), 'zh-CN') || a.id - b.id);
+        table.innerHTML = (quotaExpanded ? items : items.slice(0, 5)).map(item => {
+          const active = enabled(item);
+          const limitAmount = item.limit / quotaSnapshot.currency.quotaPerUnit * quotaSnapshot.currency.displayRate;
+          const temporaryExpansion = active && Math.abs(limitAmount - quotaConfig.baseline) > 1e-8;
+          const percent = active ? item.used / item.limit * 100 : 0;
+          const tone = percent >= 100 ? 'danger' : percent >= 80 ? 'warning' : '';
+          const period = item.periodType === 'days' ? `每 ${item.periodDays} 天` : item.periodType === 'week' ? '每周' : '每月';
+          const remainingMs = item.resetAt * 1000 - Date.now();
+          const resetNote = remainingMs <= 0 ? '已到重置时间，等待上游确认' : remainingMs < 86400000 ? '不足 1 天后重置' : `约 ${Math.ceil(remainingMs / 86400000)} 天后重置`;
+          return `<tr><td>${escapeHtml(nameFor(item))}<span class="quota-subtext">${active ? period : '未启用周期限额'}</span></td>
+            <td class="number">${active ? `${quotaAmount(item.used, item)} / <span class="${temporaryExpansion ? 'quota-expanded-limit' : ''}">${quotaAmount(item.limit, item)}</span>${temporaryExpansion ? '<span class="quota-expansion-label">临时扩充</span>' : ''}` : '—'}</td>
+            <td>${active ? `<div class="quota-progress"><div class="quota-track" role="progressbar" aria-label="${escapeHtml(nameFor(item))}额度使用率" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.min(100, percent).toFixed(1)}" aria-valuetext="已用 ${percent.toFixed(1)}%"><div class="quota-fill ${tone}" style="width:${Math.min(100, percent)}%"></div></div><span>${percent.toFixed(1)}%</span></div>` : '—'}</td>
+            <td class="number">${active ? quotaAmount(item.remaining, item) : '—'}</td>
+            <td>${active && item.resetAt > 0 ? `${quotaDate(item.resetAt * 1000)}<span class="quota-subtext">${resetNote}</span>` : '—'}</td></tr>`;
+        }).join('');
+        empty.hidden = items.length > 0;
+        empty.textContent = '该成员暂无 API 额度记录';
+        toggle.hidden = items.length <= 5;
+        toggle.textContent = quotaExpanded ? '收起' : `展开全部 ${items.length} 个 API`;
+        toggle.setAttribute('aria-expanded', String(quotaExpanded));
+      }
+
+      async function loadQuotas(config) {
+        const controller = quotaLoad = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 15000);
+        try {
+          const response = await fetch(`data/quotas.json?t=${Date.now()}`, { cache: 'no-store', signal: controller.signal });
+          if (!response.ok) throw new Error('Quota request failed');
+          const snapshot = await response.json();
+          const positive = value => typeof value === 'number' && Number.isFinite(value) && value > 0;
+          const nonnegative = value => typeof value === 'number' && Number.isFinite(value) && value >= 0;
+          if (snapshot.version !== 1 || !Number.isFinite(Date.parse(snapshot.updatedAt)) || !Array.isArray(snapshot.items)
+            || !positive(snapshot.currency?.quotaPerUnit) || !positive(snapshot.currency?.displayRate)
+            || !snapshot.items.every(item => nonnegative(item.id) && typeof item.name === 'string'
+              && ['', 'days', 'week', 'month'].includes(item.periodType) && ['', 'cny', 'quota'].includes(item.unit)
+              && ['limit', 'used', 'remaining', 'resetAt', 'periodDays'].every(key => nonnegative(item[key])))) {
+            throw new Error('Invalid quota snapshot');
+          }
+          const namesChanged = !quotaSnapshot || snapshot.items.length !== quotaSnapshot.items.length
+            || snapshot.items.some((item, i) => item.name !== quotaSnapshot.items[i].name);
+          if (controller !== quotaLoad) return;
+          quotaSnapshot = snapshot;
+          quotaError = Boolean(config.failed);
+          if (namesChanged && appliedKey) {
+            const member = elements.memberFilter.value;
+            initializeDimensionFilters();
+            if (member !== elements.memberFilter.value) render();
+          }
+        } catch (error) {
+          if (controller !== quotaLoad) return;
+          quotaError = true;
+        } finally {
+          clearTimeout(timeout);
+          if (quotaLoad === controller) quotaLoad = null;
+        }
+        renderQuotas();
+      }
+
       function resizeIfNeeded(chart) {
         const el = chart.getDom();
         if (chart.getWidth() !== el.clientWidth || chart.getHeight() !== el.clientHeight) {
@@ -1618,6 +1775,7 @@
         const focus = list => modelMember ? list.filter(row => row.member === modelMember) : list;
         const focusedRows = focus(rows);
         const summaryRows = periodMode === 'year' ? focusedRows : focus(applyDimensionFilters(weeklyRows));
+        if (quotaConfig && lastQuotaMember !== elements.memberFilter.value) renderQuotas();
         renderMetrics(memberData);
         renderPeriodSummaryChart(summaryRows);
         renderFrequencyChart(focusedRows);
@@ -1712,6 +1870,7 @@
             const response = await getFile(CATALOG_URL, signal);
             const next = await response.json();
             signal.throwIfAborted();
+            configureQuotas(next.quotas);
             if (!Array.isArray(next.months) || !next.months.some(file => Number(file.rows) > 0)) {
               throw new Error('月份目录中没有可用数据');
             }
@@ -1938,6 +2097,11 @@
           }, 120);
         });
 
+        document.getElementById('quotaSort').addEventListener('change', renderQuotas);
+        document.getElementById('quotaToggle').addEventListener('click', () => {
+          quotaExpanded = !quotaExpanded;
+          renderQuotas();
+        });
         setPeriodMode('month', false);
         loadData();
         setInterval(() => loadData(true), REFRESH_INTERVAL_MS);

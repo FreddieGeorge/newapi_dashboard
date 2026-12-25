@@ -60,7 +60,8 @@ New API 日志导出接口
 .
 |-- index.html
 |-- server/
-|   `-- update_dashboard.py
+|   |-- update_dashboard.py
+|   `-- quota_collector.py
 |-- tests/
 |-- deploy/
 |   |-- deploy-dashboard.ps1
@@ -110,7 +111,7 @@ sudo install -d -o "$USER" -g "$USER" -m 755 /var/www/newapi-dashboard /var/www/
 install -m 644 index.html /var/www/newapi-dashboard/index.html
 install -m 644 vendor/echarts.min.js vendor/papaparse.min.js /var/www/newapi-dashboard/vendor/
 install -d -m 755 "$HOME/newapi-dashboard-runtime/logs" "$HOME/newapi-dashboard-runtime/state"
-install -m 750 server/update_dashboard.py "$HOME/newapi-dashboard-runtime/update_dashboard.py"
+install -m 750 server/update_dashboard.py server/quota_collector.py "$HOME/newapi-dashboard-runtime/"
 ```
 
 ## 3. 配置 API 认证信息
@@ -185,6 +186,22 @@ python3 "$HOME/newapi-dashboard-runtime/update_dashboard.py" --refresh-previous
 
 环境变量中的凭证可能被进程管理工具记录，因此生产环境更推荐权限为 `600` 的配置文件。
 
+### 可选功能：周期额度
+
+默认关闭。需要支持人民币显示和周期额度字段的 New API 实例。`/api/status` 提供换算参数，`/api/token/` 分页提供每个 API 的周期、限额、已用、剩余及重置时间。更新器沿用日志导出地址的路径前缀、用户 ID 和访问令牌。升级时按上方命令安装两个 Python 文件。快照含 API 名称和使用情况，不含密钥，请限制看板访问权限。
+
+设置 `NEW_API_QUOTA_ENABLED=true` 可启用额度，`NEW_API_QUOTA_BASELINE=200` 可自定义基准。环境变量优先于配置文件。定时任务建议在配置目录创建以下文件（示例使用默认目录）。
+
+```bash
+printf 'true\n' > "$HOME/.config/newapi-dashboard/quota_enabled"
+printf '200\n' > "$HOME/.config/newapi-dashboard/quota_baseline"
+flock -w 240 "$HOME/newapi-dashboard-runtime/update.lock" python3 "$HOME/newapi-dashboard-runtime/update_dashboard.py"
+```
+
+基准为正数，单位为人民币元，默认 150。启用周期限额的 API 只要限额高于或低于基准，都会显示“临时扩充”。此设置仅影响标记，不会修改上游限额。额度面板仅跟随成员筛选。采集失败时保留上次快照并提示，不影响用量统计。
+
+关闭时将开关设为 `false` 并重新运行更新器。下次成功发布索引后，面板会隐藏，原有额度快照会被移除。离线命令 `--rebuild-summary` 只应用配置，不采集新额度。
+
 ## 5. 配置 Nginx 和登录密码
 
 配置文件默认启用 HTTP Basic Auth。创建用户名时，将 `dashboard` 替换为你希望使用的登录名：
@@ -255,7 +272,7 @@ cd ~/newapi-dashboard
 git pull --ff-only
 install -m 644 index.html /var/www/newapi-dashboard/index.html
 install -m 644 vendor/echarts.min.js vendor/papaparse.min.js /var/www/newapi-dashboard/vendor/
-install -m 750 server/update_dashboard.py "$HOME/newapi-dashboard-runtime/update_dashboard.py"
+install -m 750 server/update_dashboard.py server/quota_collector.py "$HOME/newapi-dashboard-runtime/"
 ```
 
 ### 为已有 CSV 归档启用汇总

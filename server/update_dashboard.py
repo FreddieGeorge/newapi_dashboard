@@ -3,6 +3,7 @@ import csv
 import hashlib
 import io
 import json
+import math
 import os
 import sys
 import urllib.parse
@@ -48,6 +49,38 @@ def read_setting(environment_name, file_path):
     if not value:
         raise RuntimeError(f"Configuration file is empty: {file_path}")
     return value
+
+
+def quota_settings():
+    def setting(name, default):
+        key = "NEW_API_" + name.upper()
+        path = CONFIG_DIR / name
+        return read_setting(key, path) if os.environ.get(key) or path.exists() else default
+
+    switch = setting("quota_enabled", "false").lower()
+    if switch in ("0", "false", "off", "no"):
+        return {"enabled": False}
+    if switch not in ("1", "true", "on", "yes"):
+        raise ValueError("Invalid NEW_API_QUOTA_ENABLED")
+    baseline = float(setting("quota_baseline", "150"))
+    if not math.isfinite(baseline) or baseline <= 0:
+        raise ValueError("NEW_API_QUOTA_BASELINE must be a positive CNY amount")
+    return {"enabled": True, "baseline": baseline}
+
+
+def sync_quotas(config, export_url, user_id, token):
+    if not config["enabled"]:
+        return
+    try:
+        from quota_collector import update_quotas
+        count = update_quotas(export_url, user_id, token, DATA_DIR)
+        print("Updated period quotas for {} API keys".format(count))
+        config["failed"] = False
+    except Exception as error:
+        # Never log a response body or credentials.
+        print("Quota sync failed ({}). Keeping previous snapshot.".format(
+            type(error).__name__), file=sys.stderr)
+        config["failed"] = True
 
 
 def add_months(value, offset):
@@ -178,7 +211,7 @@ def publish_summary(path, previous):
             "summaryVersion": 1, "summaryHash": hashlib.sha256(encoded).hexdigest()}
 
 
-def rebuild_manifest(current_month, preserve_timestamp=False):
+def rebuild_manifest(current_month, quotas, preserve_timestamp=False):
     index = DATA_DIR / "index.json"
     old = json.loads(index.read_text(encoding="utf-8-sig")) if index.exists() else {}
     previous = {m["id"]: m for m in old.get("months", [])}
@@ -194,7 +227,10 @@ def rebuild_manifest(current_month, preserve_timestamp=False):
             "complete": month_id < current_month.strftime("%Y-%m"),
         })
 
+    if preserve_timestamp and quotas["enabled"]:
+        quotas["failed"] = old.get("quotas", {}).get("failed", False)
     manifest = {
+        "quotas": quotas,
         "version": 1,
         "updatedAt": datetime.now(TIME_ZONE).isoformat(),
         "months": months,
@@ -206,13 +242,19 @@ def rebuild_manifest(current_month, preserve_timestamp=False):
     temporary.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
     os.chmod(temporary, 0o644)
     os.replace(temporary, DATA_DIR / "index.json")
+    if not quotas["enabled"] and old.get("quotas", {}).get("enabled"):
+        try:
+            (DATA_DIR / "quotas.json").unlink()
+        except FileNotFoundError:
+            pass
 
 
 def main():
+    quotas = quota_settings()
     if sys.argv[1:] == ["--rebuild-summary"]:
         if not any(MONTHS_DIR.glob("*/????-??.csv")):
             raise RuntimeError("No local CSV archives")
-        rebuild_manifest(datetime.now(TIME_ZONE), preserve_timestamp=True)
+        rebuild_manifest(datetime.now(TIME_ZONE), quotas, preserve_timestamp=True)
         return
     supported_arguments = {"--refresh-previous"}
     unknown_arguments = set(sys.argv[1:]) - supported_arguments
@@ -237,7 +279,8 @@ def main():
     else:
         print(f"Skipped finalized month: {previous_month:%Y-%m}")
 
-    rebuild_manifest(current_month)
+    sync_quotas(quotas, export_url, user_id, token)
+    rebuild_manifest(current_month, quotas)
     print(f"Dashboard updated at {datetime.now(TIME_ZONE).isoformat()}")
 
 

@@ -7,6 +7,15 @@ let legacy = false, requests = [], broken = '', override, slow = false;
 const server = http.createServer((req, res) => {
   const path = new URL(req.url, 'http://localhost').pathname.slice(1);
   requests.push(path);
+  if (path === 'data/quotas.json') {
+    return res.end(JSON.stringify({
+      version:1, updatedAt:new Date().toISOString(), currency:{quotaPerUnit:1000,displayRate:2},
+      items:[150,200,100,120,130,140].map((limit,id)=>({
+        id,name:id===0?'Member00':'Extra'+id,periodType:'days',periodDays:15,unit:'cny',
+        limit:limit*500, used:limit*250, remaining:limit*250, resetAt:1800000000
+      }))
+    }));
+  }
   const name = path === '' ? 'index.html' : path === 'old' ? originalPage || 'index.html'
     : path.startsWith('vendor/') ? path
     : path.startsWith('data/') ? root + path.slice(4) : '';
@@ -106,6 +115,31 @@ async function test(browser) {
   await page.selectOption('#modelFilter','Model0');
   assert.equal((await snapshot())[3],'1');
   assert.equal((await snapshot())[1], '2,603');
+  assert.equal(await page.isVisible('#quotaSection'),false);
+  assert.ok(!requests.includes('data/quotas.json'));
+  override.quotas = {enabled:true,baseline:150};
+  await poll();
+  await page.waitForSelector('#quotaTable tr');
+  assert.equal(await page.locator('#quotaTable tr').count(),1);
+  assert.equal(await page.locator('.quota-expansion-label').count(),0);
+  assert.match(await page.innerText('#quotaTable'), /50.0%/);
+  override.quotas.baseline = 200;
+  await poll();
+  await page.waitForSelector('.quota-expansion-label');
+  await page.selectOption('#memberFilter','');
+  await page.locator('#quotaToggle').click();
+  assert.equal(await page.locator('#quotaTable tr').count(),6);
+  assert.equal(await page.locator('#quotaTable tr').filter({hasText:'Extra1'}).locator('.quota-expansion-label').count(),0);
+  override.quotas.failed = true;
+  await poll();
+  await page.waitForSelector('#quotaStatus.warning');
+  assert.match(await page.innerText('#quotaStatus'), /刷新失败/);
+  override.quotas = {enabled:false};
+  requests = [];
+  await poll();
+  assert.deepEqual(requests,['data/index.json']);
+  assert.equal(await page.isVisible('#quotaSection'),false);
+  assert.equal(await page.locator('#memberFilter option[value="Extra1"]').count(),0);
   await page.setViewportSize({width:390,height:844});
   await goto(false);
   slow=true;
